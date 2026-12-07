@@ -66,8 +66,8 @@ void miot_port_esp32_crypto_init(void);
 static const char *TAG = "DAIKIN_AIRM";
 
 /* ====== 改参数只动这一块 ====== */
-#define FW_VERSION       "v7"
-#define FW_VERSION_NOTE  "docs: temp/hum calibration guide + clearer toff/mul usage hints"
+#define FW_VERSION       "v8"
+#define FW_VERSION_NOTE  "fcnt boot-jump + throttled save (align upstream fix)"
 #define AIRM_PID         0x6651          /* 树色空气检测仪（BLE）pdid 26193 */
 #define AIRM_NAME        "SS006"         /* 扫描响应名字（与上游 airm_adv 一致） */
 
@@ -209,23 +209,71 @@ static bool id_load(void *user, miot_auth_identity_t *id)
     return true;
 }
 
+/* ---- v8：frame_cnt 防回退（对齐上游 2026-12-06 修复的思路，但改得更省 NVS） ----
+ *
+ * 网关按完整的 32 位 frame_cnt 判重，且「比历史最大值小的帧」会被当重放丢弃。
+ * 帧里只有低 8 位明文（nonce[8] = out[4]），高 24 位藏在 AES-CCM 密文里
+ * （nonce[9..11] 被搬到密文之后），所以网关看得到完整 32 位。
+ *
+ * 本板的两处计数增量：
+ *   - 轮播帧：每 4s 一帧，来自主循环
+ *   - 气体连发：每 400ms 一帧，单次 EVENT_REPEAT_GAS=180 帧、共 5 轮
+ *              = 900 帧，相当于 6 分钟的发送量
+ *
+ * 最坏情况：气体连发跑到一半被拔电（本板无电池、无软复位线，用户烧录/断电很频繁），
+ * NVS 里存的是连发开始前的值，与内存值最多差 900 帧。原样续用要重发 900 帧
+ * （纯轮播 60 分钟）才能追平，期间云端永久不更新 —— 正是上游实测到的
+ * 「重启后云端再也不更新」（他们 NVS 只剩 590、实际已数千帧）。
+ *
+ * 修法：每次上电直接跳过一段。跳过量取 3600：
+ *   - 远大于最坏落后 900 帧，保证永远领先历史最大值；
+ *   - 约为纯轮播 3600×4s = 4 小时 / 气体连发 3600×400ms = 24 分钟的发送量；
+ *   - 即便每天重启 10 次，一年消耗 3600×3650 ≈ 1.3e7 帧，
+ *     u32 上限 4.3e9 仍可撑 300 年以上，不会溢出。
+ * （上游用 20000 是给「4s 一帧、几乎不连发」的小白版留的余量；
+ *   本板气体连发密集、帧率更高，20000 反而是纯浪费，故取 3600。） */
+#define FCNT_BOOT_JUMP  3600u
+
 static void fcnt_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) { s_fcnt = 1; return; }
     uint32_t v = 0;
-    if (nvs_get_u32(h, NVS_KEY_FCNT, &v) != ESP_OK) v = 1;
-    nvs_close(h);
-    s_fcnt = v;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u32(h, NVS_KEY_FCNT, &v) != ESP_OK) v = 0;
+        nvs_close(h);
+    }
+    s_fcnt = v + FCNT_BOOT_JUMP;
+    ESP_LOGI(TAG, "frame_cnt: nvs=%lu -> boot %lu (+%u)",
+             (unsigned long)v, (unsigned long)s_fcnt, (unsigned)FCNT_BOOT_JUMP);
 }
+
+/* 落盘限流：气体连发时每 400ms 就有一帧，若每帧都 commit，
+ * 900 帧要写 900 次 NVS —— 每次 erase+write 都在 flash 上跑，
+ * 既拖慢主循环也白耗擦写寿命。改成「距上次 ≥30s 才写」
+ * 且「落后 ≥2000 帧强制写」，两头都兜住。 */
+#define FCNT_SAVE_MIN_MS   30000u
+#define FCNT_SAVE_LAG_MAX  2000u
 
 static void fcnt_save(void)
 {
+    static uint32_t last_ms;
+    static uint32_t last_saved;
+    uint32_t now = now_ms();
+
+    /* 首次调用 last_ms=0，会立即写一次，之后按间隔限流 */
+    if (last_ms != 0 &&
+        (now - last_ms) < FCNT_SAVE_MIN_MS &&
+        (s_fcnt - last_saved) < FCNT_SAVE_LAG_MAX) {
+        return;
+    }
+
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u32(h, NVS_KEY_FCNT, s_fcnt);
     nvs_commit(h);
     nvs_close(h);
+    last_ms = now;
+    last_saved = s_fcnt;
 }
 
 /* ---- v6：补偿参数持久化 ---- */
@@ -536,6 +584,9 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 static void fire_slot(uint8_t slot, const char *src)
 {
     s_fcnt++;
+    /* v8：事件触发是低频操作（气体最密也就 10min 一次），立刻落盘一次，
+     * 避免「触发后马上拔电」时 NVS 仍停在旧值。配合 FCNT_BOOT_JUMP 双保险。 */
+    fcnt_save();
     if (slot == SLOT_TVOC || slot == SLOT_HCHO) {
         /* 气体：顺序排队不打断——已在窗内只记 mask，当前槽跑满 180 帧后再发下一槽 */
         s_gas_mask |= (uint8_t)(1u << slot);
@@ -836,7 +887,7 @@ static void cli_task(void *arg)
         } else if (!strncmp(line, "info", 4)) {
             ESP_LOGI(TAG, "fw=%s (%s) PID=0x%04X MAC %02X:%02X:%02X:%02X:%02X:%02X bound=%d sim=%d "
                      "T=%.1f(raw %.1f) H=%.1f(raw %.1f) AQI=%u TVOC=%.2f CO2=%u HCHO=%.2f "
-                     "PM2.5raw=%u sgp[tvoc=%uppb co2eq=%uppm] comp[off=%.1fC hmul=%.2f]",
+                     "PM2.5raw=%u sgp[tvoc=%uppb co2eq=%uppm] comp[off=%.1fC hmul=%.2f] fcnt=%lu",
                      FW_VERSION, FW_VERSION_NOTE, AIRM_PID,
                      s_mac_air[5], s_mac_air[4], s_mac_air[3],
                      s_mac_air[2], s_mac_air[1], s_mac_air[0],
@@ -847,7 +898,8 @@ static void cli_task(void *arg)
                      v_co2, (double)v_hcho, v_pm25_raw,
                      daikin_sensors_sgp_tvoc_ppb(), daikin_sensors_sgp_co2_ppm(),
                      (double)s_temp_offset_x10 / 10.0,
-                     (double)s_hum_mult_max_x100 / 100.0);
+                     (double)s_hum_mult_max_x100 / 100.0,
+                     (unsigned long)s_fcnt);
         } else if (!strncmp(line, "factory", 7)) {
             ESP_LOGW(TAG, "cli factory -> erase NVS & reboot");
             nvs_flash_erase(); vTaskDelay(pdMS_TO_TICKS(200)); esp_restart();
@@ -1064,7 +1116,10 @@ void app_main(void)
                     s_idx = (s_idx + 1) % AIRM_SLOTS;
                     s_fcnt++;
                 }
-                if ((s_fcnt % 10) == 0) fcnt_save();
+                /* v8：每帧都调用，由 fcnt_save 内部按「30s 间隔 / 落后 2000 帧」
+                 * 自行限流。原来写死 %10 会在气体连发时每 4s 写一次 NVS，
+                 * 900 帧连发期间要写 90 次，白耗 flash 擦写。 */
+                fcnt_save();
                 if (build_frame(s_idx) >= 0) {
                     /* v4：每 15 帧打一次广播帧诊断，六槽各覆盖约 2~3 次 */
                     if ((s_fcnt % 15) == 0) adv_dump_diag("rotate");

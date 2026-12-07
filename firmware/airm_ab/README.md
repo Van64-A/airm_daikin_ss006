@@ -6,11 +6,11 @@
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| `airm_daikin_ab.bin` | 591,696 B | 应用固件（v7），写入 `0x10000` |
+| `airm_daikin_ab.bin` | 591,856 B | 应用固件（v8），写入 `0x10000` |
 | `bootloader.bin` | 25,904 B | 二级引导，写入 `0x1000`（首次才需要） |
 | `partition-table.bin` | 3,072 B | 分区表，写入 `0x8000`（首次才需要） |
 
-当前版本 **v7**，MD5 `12786074cc633b84ac780a2389ef9d0f`
+当前版本 **v8**，MD5 `3531e8eec7087b37c5f0897826b563b6`
 
 ## 烧录
 
@@ -61,7 +61,8 @@ bootloader，不会自己跑新固件**。
 串口 115200 打开，正常应看到：
 
 ```
-fw=v7 (...) PID=0x6651 MAC XX:XX:XX:XX:XX:XX bound=...
+fw=v8 (...) PID=0x6651 MAC XX:XX:XX:XX:XX:XX bound=...
+frame_cnt: nvs=33 -> boot 3633 (+3600)    ← v8 计数器防回退
 bb th_bus 19/21: 2 dev 0x40 0x58          ← HDC1080 + SGP30 都在
 bb pm25_bus 23/22: 1 dev 0x28             ← PM2005/2105 在
 probe: hdc1080@19/21=ACK sgp30@19/21=ACK pm@23/22=ACK
