@@ -67,7 +67,7 @@ static const char *TAG = "DAIKIN_AIRM";
 
 /* ====== 改参数只动这一块 ====== */
 #define FW_VERSION       "v8"
-#define FW_VERSION_NOTE  "fcnt boot-jump + throttled save (align upstream fix)"
+#define FW_VERSION_NOTE  "hcho: accept FF17 active frame + FF86 QA"
 #define AIRM_PID         0x6651          /* 树色空气检测仪（BLE）pdid 26193 */
 #define AIRM_NAME        "SS006"         /* 扫描响应名字（与上游 airm_adv 一致） */
 

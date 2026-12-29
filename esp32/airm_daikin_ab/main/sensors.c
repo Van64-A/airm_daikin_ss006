@@ -25,9 +25,13 @@
  *   本驱动: tvoc_ugm3 = ppb * 3.0，封顶 10000；上电后前 15s 为 SGP30 初始化期不出数。
  *
  * ZE08-CH2O 甲醛口径（复刻 header/ze08-ch2o.h）：
- *   QA 模式：先发 9 字节设模式帧，之后每次发 9 字节查询帧，读 9 字节应答。
- *   应答 buf[0]=0xFF buf[1]=0x86，(buf[2]<<8|buf[3]) = ug/m3 字段，buf[8] = 校验和。
- *   上游 publish 的是 concentration_ugm3（即 buf[2..3]），yaml 再直接当 ug/m3 用。
+ *   QA 模式：先发 9 字节设模式帧，之后每次发 9 字节查询帧，读最多 32 字节应答帧。
+ *   帧同步：在缓冲中按偏移回溯找 0xFF 帧头 + 命令字（0x86 / 0x17）+ 校验和，
+ *           避免残留字节或多帧粘连造成错位；校验 = (~(buf[1..7] 之和) + 1) & 0xFF，存于 buf[8]。
+ *   FF 86 问答应答：(buf[2]<<8|buf[3]) = ug/m3 字段，直接作为浓度值。
+ *   FF 17 主动/兼容应答：buf[2]=0x04 表示单位 ppb，(buf[4]<<8|buf[5]) = ppb，
+ *           按 1 ppm = 1.25 mg/m3 换算 => ug/m3 = ppb * 1.25，与 FF 86 统一口径。
+ *   部分兼容版模块切 QA 后主动上传停止，但对查询帧仍回 FF 17 帧头，故两种帧都解析。
  *   模块不在场时 UART 无应答；本驱动在连续失败后把 TX/RX 对调再试一次（兼容接反）。
  */
 #include "sensors.h"
@@ -483,12 +487,13 @@ static bool cm1106_read(uint16_t *co2_ppm)
     return true;
 }
 
-/* ---------------- ZE08-CH2O 甲醛（UART2，QA 模式） ----------------
+/* ---------------- ZE08-CH2O 甲醛（UART2，兼容问答帧与主动上传帧） ----------------
  * 设 QA 模式：FF 01 78 41 00 00 00 00 46
  * 查询帧：  FF 01 86 00 00 00 00 00 79
- * 应答 9 字节：FF 86 [ugH ugL] [ppbH ppbL] [tempH tempL] chk
+ * 问答应答 9 字节：FF 86 [ugH ugL] [rsv][rsv] [ppbH ppbL] [rsv] chk
+ * 主动上传 9 字节：FF 17 04 [dec] [ppbH ppbL] [fullH fullL] chk
  *   chk = (~(buf[1]+...+buf[7]) + 1) & 0xFF
- * 上游 publish 的是 buf[2..3]（ug/m3 字段）。 */
+ * 部分兼容版模块切 QA 后仍以 FF 17 主动帧应答，故两种帧都解析并统一为 ug/m3。 */
 static const uint8_t ZE_SET_QA[9]  = {0xFF,0x01,0x78,0x41,0x00,0x00,0x00,0x00,0x46};
 static const uint8_t ZE_QUESTION[9] = {0xFF,0x01,0x86,0x00,0x00,0x00,0x00,0x00,0x79};
 
@@ -506,24 +511,35 @@ static bool ze_read(float *hcho_ugm3)
     uart_flush_input(ZE_UART);
     if (uart_write_bytes(ZE_UART, ZE_QUESTION, 9) != 9) return false;
 
-    uint8_t resp[9];
-    int got = uart_read_bytes(ZE_UART, resp, 9, pdMS_TO_TICKS(ZE_RESP_TIMEOUT_MS));
-    if (got != 9) {
-        s_ze_fail_streak++;
-        return false;
+    uint8_t buf[32];
+    int got = uart_read_bytes(ZE_UART, buf, sizeof(buf), pdMS_TO_TICKS(ZE_RESP_TIMEOUT_MS));
+    if (got >= 9) {
+        /* 帧同步：在缓冲中回溯查找合法的 FF 86 / FF 17 帧 */
+        for (int off = 0; off + 9 <= got; off++) {
+            if (buf[off] != 0xFF) continue;
+            uint8_t cmd = buf[off + 1];
+            if (cmd != 0x86 && cmd != 0x17) continue;
+            if (buf[off + 8] != ze_checksum(buf + off)) continue;
+
+            float ug;
+            if (cmd == 0x86) {
+                /* 问答应答：Byte2..3 = ug/m3 */
+                ug = (float)(((uint16_t)buf[off + 2] << 8) | buf[off + 3]);
+            } else {
+                /* 主动上传帧：Byte2=单位(0x04=ppb)，Byte4..5=ppb
+                 * 1 ppm = 1.25 mg/m3 => 1 ppb = 1.25 ug/m3 */
+                if (buf[off + 2] != 0x04) continue;
+                uint16_t ppb = (uint16_t)(((uint16_t)buf[off + 4] << 8) | buf[off + 5]);
+                ug = (float)ppb * 1.25f;
+            }
+            *hcho_ugm3 = ug;
+            s_ze_fail_streak = 0;
+            return true;
+        }
+        ESP_LOGW(TAG, "ze08 bad frame/checksum");
     }
-    if (resp[0] != 0xFF || resp[1] != 0x86) {
-        s_ze_fail_streak++;
-        return false;
-    }
-    if (resp[8] != ze_checksum(resp)) {
-        ESP_LOGW(TAG, "ze08 bad checksum");
-        return false;
-    }
-    uint16_t ug = (uint16_t)(((uint16_t)resp[2] << 8) | resp[3]);
-    *hcho_ugm3 = (float)ug;
-    s_ze_fail_streak = 0;
-    return true;
+    s_ze_fail_streak++;
+    return false;
 }
 
 /* ---------------- 初始化 ---------------- */
